@@ -1,0 +1,228 @@
+#!/bin/sh
+# tabwiz-fixes — THE fixes file of debian4goya. One file, every fix with the reason it exists.
+# Copyright (c) 2026 as999 (github.com/as999X)
+#
+# It runs inside the system (as root), the same way everywhere:
+#   the build (debian4goya-install.sh, through chroot)   tabwiz-fixes all
+#   a card already built (debian4goya-test.sh)           tabwiz-fixes all
+#   the tablet (sudo tabwiz-update, the setup screen)    tabwiz-fixes all / desktops
+#   apt, after every install or removal                  tabwiz-fixes apps   (no apt calls in this part)
+# Rules for this file:
+#   - a new fix is a new block (or a change to its block); nothing goes into the installer or the test script
+#   - every block says: SINCE (version), PROBLEM (what was seen), CAUSE, and what it does
+#   - every block can run again and again (it checks first, then acts)
+#   - a fix that is no longer needed is deleted here, with a line in REMOVED at the end
+set -u
+export DEBIAN_FRONTEND=noninteractive
+SRC=/usr/local/src/goya-desktop     # touchwiz-next (the desktop)
+GS=/usr/local/src/goya-system       # goya-system (this file's repository)
+L=/usr/local/bin; A=/usr/local/share/applications; TW=/usr/local/share/goya/touchwiz
+say() { [ "${TABWIZ_FIXES_QUIET:-0}" = 1 ] || echo "    $*"; }
+has() { dpkg-query -W -f '${Status}' "$1" 2>/dev/null | grep -q 'ok installed'; }
+APT() { apt-get -y -o Dpkg::Progress-Fancy=0 -o Dpkg::Options::=--force-confold "$@"; }
+
+# =====================================================================================================================
+# PROGRAMS (apt runs this part after every install / removal)
+# =====================================================================================================================
+
+# ---- A1 LibreOffice ---------------------------------------------------------------------------------- SINCE 0.14
+# PROBLEM  LibreOffice took > 700 MB and opened in a minute; its look did not fit.
+# CAUSE    Java, Skia/OpenGL and big caches are on by default; the tablet has 512 MB.
+# FIX      starters point at tabwiz-libreoffice (no Java, no Skia, small caches, Office ribbon), Polaris pictures
+#          from the user's own firmware. Removed again: its starters go too (they pointed at nothing).
+#          alpha5: it is no longer put on every card, only when chosen (build tool, Store, apt).
+fix_libreoffice() {
+	mkdir -p "$A"
+	if [ -x /usr/bin/libreoffice ] && [ -x $L/tabwiz-libreoffice ]; then
+		[ "$(readlink $L/libreoffice 2>/dev/null)" = tabwiz-libreoffice ] || ln -sf tabwiz-libreoffice $L/libreoffice
+		[ "$(readlink $L/soffice 2>/dev/null)" = tabwiz-libreoffice ] || ln -sf tabwiz-libreoffice $L/soffice
+		for d in /usr/share/applications/libreoffice-*.desktop; do
+			[ -f "$d" ] || continue; o=$A/$(basename "$d")
+			grep -q 'Exec=.*/usr/local/bin/libreoffice' "$o" 2>/dev/null || sed -e 's#^Exec=libreoffice#Exec=/usr/local/bin/libreoffice#' "$d" > "$o"
+		done
+		if [ -d $TW/ics-polarisofficetablet ] && [ ! -f /usr/lib/libreoffice/share/config/images_polaris.zip ] && [ -f $SRC/tools/tabwiz-polaris-office ]; then
+			python3 $SRC/tools/tabwiz-polaris-office $TW >/dev/null 2>&1 || true
+		fi
+		say "LibreOffice: light settings"
+	else
+		[ "$(readlink $L/libreoffice 2>/dev/null)" = tabwiz-libreoffice ] && rm -f $L/libreoffice $L/soffice
+		rm -f $A/libreoffice-*.desktop
+	fi
+}
+
+# ---- A2 the apt hook ---------------------------------------------------------------------------------- SINCE alpha5
+# PROBLEM  a program installed from the Store or by hand did not get its fix (A1) until the next build.
+# CAUSE    the fixes only ran at build time.
+# FIX      apt calls "tabwiz-fixes apps" after every install / removal. alpha6b: the old hook called
+#          tabwiz-app-fixes, which is now this file; the old name is removed.
+fix_apt_hook() {
+	echo 'DPkg::Post-Invoke { "if [ -x /usr/local/sbin/tabwiz-fixes ]; then TABWIZ_FIXES_QUIET=1 /usr/local/sbin/tabwiz-fixes apps; fi"; };' \
+		> /etc/apt/apt.conf.d/80tabwiz-app-fixes
+	rm -f /usr/local/sbin/tabwiz-app-fixes
+}
+
+# =====================================================================================================================
+# OTHER DESKTOPS (the setup screen runs this part after it installs one)
+# =====================================================================================================================
+
+# ---- D1 Phosh keyboard ------------------------------------------------------------------------- SINCE before alpha5
+# PROBLEM  no on-screen keyboard in Phosh.
+# CAUSE    phosh-osk-stub does not start here ("sm.puri.OSK0 not provided").
+# FIX      squeekboard is Phosh's keyboard.
+fix_phosh_keyboard() {
+	[ -e /usr/share/applications/sm.puri.Squeekboard.desktop ] && \
+		update-alternatives --set Phosh-OSK /usr/share/applications/sm.puri.Squeekboard.desktop >/dev/null 2>&1
+	return 0
+}
+
+# ---- D2 Phosh power apps ------------------------------------------------------------------------------ SINCE 0.14
+# PROBLEM  no way to log out / restart / power off from Phosh at the tablet; a password was asked for them.
+# FIX      Log out / Suspend / Restart / Power off as apps, and a polkit rule without password for them.
+fix_phosh_power() {
+	[ -d $GS/data/phosh ] || return 0
+	mkdir -p "$A" /etc/polkit-1/rules.d
+	cp $GS/data/phosh/tabwiz-*.desktop "$A/" 2>/dev/null
+	[ -f $GS/data/49-tabwiz-power.rules ] && cp $GS/data/49-tabwiz-power.rules /etc/polkit-1/rules.d/
+	return 0
+}
+
+# ---- D3 Lomiri keyboard and settings ---------------------------------------------------------------- SINCE alpha5
+# PROBLEM  inside Lomiri, GTK/Qt programs had no keyboard; Lomiri fell back to the login screen and its
+#          Settings did not open.
+# CAUSE    Maliit is not chosen for GTK/Qt; accounts-daemon was masked (0.12, memory) and Lomiri needs it.
+# FIX      Maliit for GTK/Qt only inside a Lomiri session; accounts-daemon unmasked (started on demand only).
+fix_lomiri() {
+	if [ -e /usr/share/wayland-sessions/lomiri.desktop ] || command -v lomiri >/dev/null 2>&1; then
+		mkdir -p /etc/profile.d
+		cat > /etc/profile.d/tabwiz-lomiri-keyboard.sh <<'K'
+case "${XDG_CURRENT_DESKTOP:-}${XDG_SESSION_DESKTOP:-}" in *[Ll]omiri*) export QT_IM_MODULE=maliit GTK_IM_MODULE=maliit ;; esac
+K
+		systemctl unmask accounts-daemon.service >/dev/null 2>&1
+		systemctl enable accounts-daemon.service >/dev/null 2>&1 || true
+	else
+		rm -f /etc/profile.d/tabwiz-lomiri-keyboard.sh
+	fi
+	return 0
+}
+
+# ---- D4 PackageKit ---------------------------------------------------------------------------- SINCE before alpha5
+# PROBLEM  memory and CPU used in the background after login.
+# CAUSE    GNOME / KDE desktops bring PackageKit, which refreshes the package lists by itself.
+# FIX      masked (the Store and apt do not need it).
+fix_packagekit() { systemctl mask packagekit.service >/dev/null 2>&1; return 0; }
+
+# =====================================================================================================================
+# THE SYSTEM (needs the network inside the system: the build, the test script, tabwiz-update)
+# =====================================================================================================================
+
+# ---- S1 Mesa: Debian 13's own ----------------------------------------------------------------- SINCE alpha6b
+# PROBLEM  alpha6: opening TouchWiz Next sends you back to the login screen; many new errors.
+# CAUSE    (suspected, to be confirmed with the reports of the two cards) since an alpha5 test-script fix Mesa
+#          came from trixie-backports (26.x) and every update moved it further; trixie's own Mesa was what the
+#          cards had before the problems. A crash in the graphics driver ends the desktop -> login screen.
+# FIX      trixie's own Mesa is put back (downgrade of every mesa package that came from backports) and kept
+#          (apt pin). TABWIZ_MESA=backports keeps the newer one (no pin).
+fix_mesa() {
+	PIN=/etc/apt/preferences.d/goya-mesa
+	if [ "${TABWIZ_MESA:-stable}" = backports ]; then rm -f $PIN; say "Mesa: backports kept (TABWIZ_MESA=backports)"; return 0; fi
+	printf 'Package: src:mesa\nPin: release n=trixie-backports\nPin-Priority: -1\n' > $PIN
+	BP=$(dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package} ${Version} ${source:Package}\n' 2>/dev/null \
+		| awk '$1 ~ /^ii/ && $3 ~ /~bpo/ && $4 == "mesa" { print $2 "/trixie" }')
+	if [ -n "$BP" ]; then
+		if APT install --allow-downgrades --no-install-recommends $BP >/dev/null 2>&1; then
+			say "Mesa: back to Debian 13's ($(dpkg-query -W -f '${Version}' libgl1-mesa-dri 2>/dev/null))"
+		else say "(Mesa: going back to Debian 13's failed: $(echo $BP | tr ' ' ','))"; fi
+	else say "Mesa: Debian 13's ($(dpkg-query -W -f '${Version}' libgl1-mesa-dri 2>/dev/null))"; fi
+}
+
+# ---- S2 EROFS Android system -------------------------------------------------------------------- SINCE alpha5
+# PROBLEM  no Wi-Fi: goya-firmware could not take the Wi-Fi firmware from Android.
+# CAUSE    on some tablets the Android system partition is EROFS (Android 17 ROM); the 4.19 kernel cannot mount it.
+# FIX      erofsfuse reads it (goya-firmware uses it).
+fix_erofs() { has erofsfuse || { APT install --no-install-recommends erofsfuse >/dev/null 2>&1 && say "erofsfuse installed" || say "(erofsfuse could not be installed)"; }; }
+
+# ---- S3 Arabic locale ------------------------------------------------------------------------------ SINCE alpha6
+# PROBLEM  Settings > Language > العربية: GTK/Qt programs and dates stayed English.
+# CAUSE    only C.UTF-8 was generated.
+# FIX      ar_IQ.UTF-8 and en_US.UTF-8 are generated.
+fix_locale() {
+	[ -f /etc/locale.gen ] || return 0
+	if ! locale -a 2>/dev/null | grep -qi '^ar_IQ.utf8$'; then
+		sed -i -E 's/^# *(ar_IQ\.UTF-8|en_US\.UTF-8)/\1/' /etc/locale.gen; locale-gen >/dev/null 2>&1 && say "Arabic locale made"
+	fi
+	return 0
+}
+
+# ---- S4 start menu name ------------------------------------------------------------------------------- SINCE alpha5
+# PROBLEM  the start menu said TouchWiz Next / TabWizDE: it is the name of the desktop, not of the system.
+# FIX      the entries say Debian 13 (older cards are renamed too).
+fix_grub_name() {
+	GC=/boot/efi/grub/grub.cfg
+	[ -f $GC ] && grep -qE "menuentry '(TouchWiz Next|TabWizDE|Debian for Goya|Debian GNU/Linux)" $GC && \
+		sed -i -E "s/menuentry '(TouchWiz Next|TabWizDE|Debian for Goya|Debian GNU\/Linux)/menuentry 'Debian 13/g" $GC
+	return 0
+}
+
+# ---- S5 camera sharing loop --------------------------------------------------------------------- SINCE alpha6b
+# PROBLEM  (card report, new card) goya-camera-share failed and restarted every ~8 s for the whole session:
+#          ~90 failures in 12 minutes, each with a kernel warning (v4l_enum_fmt); CPU and log flooded.
+#          The old, working card did not have this service.
+# CAUSE    Restart=on-failure with no limit; the camera does not answer the way the service expects.
+# FIX      the unit gives up after 3 failed starts in 2 minutes (the camera itself still works in the Camera app).
+fix_camera_share() {
+	U=/etc/systemd/system/goya-camera-share.service
+	[ -f $U ] && [ -f $GS/system/goya-camera-share.service ] && ! grep -q StartLimitBurst $U && \
+		{ install -m 644 $GS/system/goya-camera-share.service $U; systemctl daemon-reload 2>/dev/null; say "camera sharing: no endless restarts"; }
+	return 0
+}
+
+# ---- S6 Lomiri: Mir's graphics driver ---------------------------------------------------------- SINCE alpha6e
+# PROBLEM  (session trace) Lomiri goes back to the login screen after ~30 s.
+# CAUSE    lomiri.service: "Failed to load libraries from path: /usr/lib/arm-linux-gnueabihf/mir/server-platform";
+#          the Mir graphics/input platform (a Recommends of Lomiri) was not installed (--no-install-recommends).
+# FIX      mir-platform-graphics-gbm-kms (Mir's KMS driver + evdev input) when Lomiri is installed.
+fix_lomiri_mir() {
+	has lomiri || return 0
+	ls /usr/lib/*/mir/server-platform/graphics-* >/dev/null 2>&1 && return 0
+	APT install --no-install-recommends mir-platform-graphics-gbm-kms >/dev/null 2>&1 \
+		|| APT install --no-install-recommends mir-platform-graphics-gbm-kms23 mir-platform-input-evdev10 >/dev/null 2>&1
+	ls /usr/lib/*/mir/server-platform/graphics-* >/dev/null 2>&1 && say "Lomiri: Mir graphics driver installed" || say "(Lomiri: Mir graphics driver could not be installed)"
+}
+
+# ---- S7 X11 desktops: the X server --------------------------------------------------------------- SINCE alpha6e
+# PROBLEM  (session trace) Cinnamon (X11) and MATE go back to the login screen at once (exit code 127).
+# CAUSE    x11-session.log: "exec: startx: not found": the desktops were there but not the X server (xinit, Xorg).
+# FIX      when any X11 desktop is installed, the X server is installed too.
+fix_x11() {
+	ls /usr/share/xsessions/*.desktop >/dev/null 2>&1 || return 0
+	command -v startx >/dev/null 2>&1 && return 0
+	APT install --no-install-recommends xserver-xorg-core xserver-xorg-input-libinput x11-xserver-utils xinit >/dev/null 2>&1 \
+		&& say "X11 desktops: X server installed" || say "(X11 desktops: the X server could not be installed)"
+}
+
+# ---- S8 urfkill crash loop ---------------------------------------------------------------------- SINCE alpha6f
+# PROBLEM  (goya-report) urfkilld (brought by Lomiri) crashes (SIGSEGV) and restarts every 2 s, all the time,
+#          in every desktop: CPU and the journal used for nothing.
+# CAUSE    it looks for DMI data, which an ARM tablet does not have, then crashes.
+# FIX      masked (Wi-Fi/Bluetooth on/off still work through rfkill / NetworkManager).
+fix_urfkill() { [ -e /usr/lib/systemd/system/urfkill.service ] || [ -e /lib/systemd/system/urfkill.service ] || return 0
+	systemctl mask urfkill.service >/dev/null 2>&1; return 0; }
+
+# =====================================================================================================================
+apps()     { fix_libreoffice; fix_apt_hook; command -v update-desktop-database >/dev/null && update-desktop-database -q "$A" 2>/dev/null; return 0; }
+desktops() { fix_phosh_keyboard; fix_phosh_power; fix_lomiri; fix_packagekit; fix_urfkill; }
+system_()  { fix_mesa; fix_erofs; fix_locale; fix_grub_name; fix_camera_share; fix_lomiri_mir; fix_x11; fix_urfkill; }
+
+[ "$(id -u)" = 0 ] || { echo "run it as root"; exit 1; }
+case "${1:-all}" in
+apps) apps ;;
+desktops) desktops ;;
+system) system_ ;;
+all) system_; desktops; apps ;;
+*) echo "usage: tabwiz-fixes [all|apps|desktops|system]"; exit 2 ;;
+esac
+exit 0
+
+# REMOVED (fixes that are no longer needed; kept here so nobody adds them again by mistake)
+#   alpha6b  tabwiz-app-fixes (its content is A1/A2 above); "tabwiz-desktops fixes" (D1-D4 above)
+#   alpha6b  Mesa from trixie-backports (see S1)

@@ -1,0 +1,21 @@
+#!/bin/sh
+# tabwiz-ondemand emulators|j2me — parts that are not in the image (to keep the download small) and are installed
+# the first time they are needed (Game Hub asks for them; Wi-Fi needed). Run as root (sudo, no password: sudoers.d).
+# Copyright (c) 2026 as999 (github.com/as999X)
+set -u
+LOG=/var/log/tabwiz-ondemand.log; exec >>"$LOG" 2>&1; echo "== $(date) $*"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq || true
+case "${1:-}" in
+emulators)   # RetroArch and the Debian cores; the PS1 / J2ME cores are already in /usr/local/lib/libretro
+	/usr/local/bin/tabwiz-emulators ;;
+j2me)        # Java for the freej2me-plus core
+	for J in openjdk-21-jre-headless openjdk-25-jre-headless openjdk-17-jre-headless default-jre-headless; do
+		command -v java >/dev/null && break
+		apt-get install -y --no-install-recommends $J || true
+	done ;;
+*) echo "usage: tabwiz-ondemand emulators|j2me"; exit 2 ;;
+esac
+apt-get clean
+[ "${1:-}" = j2me ] && { command -v java >/dev/null; exit $?; }
+command -v retroarch >/dev/null
